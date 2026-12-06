@@ -32,7 +32,8 @@ WINDOWS_UNSAFE_CHARS = set('<>:"|?*')
 HEAD_RE = re.compile(r"<head\b[^>]*>", re.IGNORECASE)
 HEAD_CLOSE_RE = re.compile(r"</head\s*>", re.IGNORECASE)
 BASE_RE = re.compile(r"<base\b", re.IGNORECASE)
-HTML_URL_RE = re.compile(r"""(?:src|href)=["']([^"']+)["']|url\(["']?([^"')]+)["']?\)""", re.IGNORECASE)
+# src=/href= attributes and CSS url(...); the lookbehind skips JS calls such as measurementUrl(raw).
+HTML_URL_RE = re.compile(r"""(?:src|href)=["']([^"']+)["']|(?<![\w$.])url\(["']?([^"')]+)["']?\)""", re.IGNORECASE)
 # Script tags dropped before saving: Unity loaders the runtime injects (replaying them loads the build twice)
 # and tracking beacons whose endpoints a local server cannot answer.
 RUNTIME_ARTIFACT_RES = [
@@ -183,52 +184,34 @@ def origin_base_href(url: str) -> str:
     return f"{parsed.scheme}://{parsed.netloc}/"
 
 
-def replay_url_patch(url: str) -> str:
-    origin_json = json.dumps(origin_base_href(url).rstrip("/"))
-    return f"""<script>
-(() => {{
-  const origin = {origin_json};
-  const absolutize = (url) => {{
-    if (typeof url === "string" && url.startsWith("/")) return origin + url;
-    if (url instanceof URL && url.protocol === "file:" && url.pathname.startsWith("/")) {{
-      return origin + url.pathname + url.search + url.hash;
-    }}
-    return url;
-  }};
-
+# Replayed from file://, root-relative fetch/XHR/Worker URLs would point at the disk; send them to the origin.
+REPLAY_PATCH = r"""<script>
+(() => {
+  const origin = __ORIGIN__;
+  const abs = (u) => typeof u === "string" && u.startsWith("/") ? origin + u
+    : u instanceof URL && u.protocol === "file:" && u.pathname.startsWith("/") ? origin + u.pathname + u.search + u.hash : u;
   const originalFetch = window.fetch;
-  window.fetch = function(input, init) {{
-    if (typeof input === "string" || input instanceof URL) {{
-      input = absolutize(input);
-    }} else if (input instanceof Request && input.url.startsWith("file:///")) {{
-      const parsed = new URL(input.url);
-      input = new Request(origin + parsed.pathname + parsed.search + parsed.hash, input);
-    }}
+  window.fetch = function(input, init) {
+    if (typeof input === "string" || input instanceof URL) input = abs(input);
+    else if (input instanceof Request && input.url.startsWith("file:///")) {
+      const p = new URL(input.url);
+      input = new Request(origin + p.pathname + p.search + p.hash, input);
+    }
     return originalFetch.call(this, input, init);
-  }};
-
+  };
   const OriginalWorker = window.Worker;
-  window.Worker = function(scriptURL, options) {{
-    const resolved = absolutize(scriptURL);
-    try {{
-      return new OriginalWorker(resolved, options);
-    }} catch (error) {{
-      if (typeof resolved !== "string" || !/^https?:\\/\\//.test(resolved)) throw error;
-      const isModule = options && options.type === "module";
-      const source = isModule
-        ? `import ${{JSON.stringify(resolved)}};`
-        : `importScripts(${{JSON.stringify(resolved)}});`;
-      const blobURL = URL.createObjectURL(new Blob([source], {{ type: "text/javascript" }}));
-      return new OriginalWorker(blobURL, options);
-    }}
-  }};
+  window.Worker = function(scriptURL, options) {
+    const url = abs(scriptURL);
+    try { return new OriginalWorker(url, options); } catch (error) {
+      if (typeof url !== "string" || !/^https?:\/\//.test(url)) throw error;
+      const src = options && options.type === "module" ? `import ${JSON.stringify(url)};` : `importScripts(${JSON.stringify(url)});`;
+      return new OriginalWorker(URL.createObjectURL(new Blob([src], { type: "text/javascript" })), options);
+    }
+  };
   window.Worker.prototype = OriginalWorker.prototype;
-
   const originalOpen = XMLHttpRequest.prototype.open;
-  XMLHttpRequest.prototype.open = function(method, url, ...rest) {{
-    return originalOpen.call(this, method, absolutize(url), ...rest);
-  }};
-}})();
+  XMLHttpRequest.prototype.open = function(method, url, ...rest) { return originalOpen.call(this, method, abs(url), ...rest); };
+})();
 </script>"""
 
 
@@ -241,7 +224,8 @@ def inject_base_href(html: str, url: str) -> str:
     if BASE_RE.search(html[head.end():head_close.start() if head_close else len(html)]):
         return html
     base = f'<base href="{escape(origin_base_href(url), quote=True)}">'
-    return html[:head.end()] + base + replay_url_patch(url) + html[head.end():]
+    patch = REPLAY_PATCH.replace("__ORIGIN__", json.dumps(origin_base_href(url).rstrip("/")))
+    return html[:head.end()] + base + patch + html[head.end():]
 
 
 def rewrite_same_origin_urls(html: str, url: str) -> str:
@@ -499,14 +483,10 @@ if __name__ == "__main__":
     parser.add_argument("url", help="Base URL (e.g. https://example.com/)")
     parser.add_argument("--out", default="./stealth-clone", help="Output directory")
     parser.add_argument("--limit", type=int, default=0, help="Max URLs to render (0 = all)")
-    parser.add_argument("--settle-ms", type=int, default=2000,
-                        help="Milliseconds to wait after DOMContentLoaded before saving")
-    parser.add_argument("--screenshots", action="store_true",
-                        help="Also save a viewport PNG next to each rendered HTML file")
-    parser.add_argument("--capture-assets", action="store_true",
-                        help="Save same-origin runtime assets for local HTTP replay")
-    parser.add_argument("--single-page", action="store_true",
-                        help="Skip sitemap discovery and render only the supplied URL")
+    parser.add_argument("--settle-ms", type=int, default=2000, help="Milliseconds to wait after DOMContentLoaded before saving")
+    parser.add_argument("--screenshots", action="store_true", help="Also save a viewport PNG next to each rendered HTML file")
+    parser.add_argument("--capture-assets", action="store_true", help="Save same-origin runtime assets for local HTTP replay")
+    parser.add_argument("--single-page", action="store_true", help="Skip sitemap discovery and render only the supplied URL")
     args = parser.parse_args()
     asyncio.run(clone(args.url, Path(args.out), args.limit, args.settle_ms,
                       args.screenshots, args.capture_assets, args.single_page))
