@@ -256,7 +256,8 @@ class AssetCapture:
         self.out_dir = out_dir.resolve()
         self.base = (base_host, base_scheme, base_port)
         self.request = None  # the browser context's APIRequestContext, set by clone()
-        self._seen: set[str] = set()
+        self._seen: set[str] = set()  # saved
+        self._tried: set[str] = set()  # fetched by URL, whatever the outcome
         self._tasks: set[asyncio.Task] = set()
         self._fetch_slots = asyncio.Semaphore(FETCH_CONCURRENCY)
         self.manifest: list[dict[str, str | int]] = []
