@@ -136,6 +136,11 @@ def fetch_sitemap_urls(sitemap_url: str, base_host: str, base_scheme: str, base_
     return urls
 
 
+def _sha12(text: str) -> str:
+    """Short stable hash used to keep generated file names unique."""
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()[:12]
+
+
 def _safe_parts(raw_path: str) -> list[str]:
     """Path components that every OS can write: traversal (``..``/``.``), control and Windows-unsafe characters
     dropped, trailing dots/spaces trimmed (Windows would silently drop them), names over 200 bytes shortened."""
@@ -149,7 +154,7 @@ def _short_name(name: str) -> str:
         return name
     suffix = Path(name).suffix if len(Path(name).suffix) <= 16 else ""
     stem = name.encode("utf-8")[:120].decode("utf-8", errors="ignore")
-    return f"{stem}__l_{hashlib.sha256(name.encode('utf-8')).hexdigest()[:12]}{suffix}"
+    return f"{stem}__l_{_sha12(name)}{suffix}"
 
 
 def url_to_path(url: str) -> Path | None:
@@ -178,7 +183,7 @@ def safe_asset_suffix(name: str) -> str:
 
 
 def query_asset_parts(parts: list[str], query: str) -> list[str]:
-    marker = f"__q_{hashlib.sha256(query.encode('utf-8')).hexdigest()[:12]}"
+    marker = f"__q_{_sha12(query)}"
     suffix = safe_asset_suffix(parts[-1])
     if suffix:
         return [*parts[:-1], f"{parts[-1][:-len(suffix)]}.{marker}{suffix}"]
@@ -264,9 +269,9 @@ def srcset_urls(value: str) -> list[str]:
     urls = []
     for token in value.split():
         descriptor = re.match(r"\d+(?:\.\d+)?[wxh](?:,(.*))?$", token)
-        url = descriptor.group(1) if descriptor else token
-        if url and url.rstrip(","):
-            urls.append(url.rstrip(","))
+        url = (descriptor.group(1) if descriptor else token) or ""
+        if url := url.rstrip(","):
+            urls.append(url)
     return urls
 
 
@@ -283,13 +288,12 @@ class AssetCapture:
         self.out_dir = out_dir.resolve()
         self.base = (base_host, base_scheme, base_port)
         self.request = None  # the browser context's APIRequestContext, set by clone()
-        self._seen: set[str] = set()  # saved
         self._fetches: dict[str, asyncio.Task] = {}  # one download per URL per run
         self._claimed: dict[str, str] = {}  # lower-cased output path -> URL saved there
         self._tasks: set[asyncio.Task] = set()
         self._fetch_slots = asyncio.Semaphore(FETCH_CONCURRENCY)
         self.manifest: list[dict[str, str | int]] = []
-        self._url_to_path: dict[str, str] = {}
+        self._url_to_path: dict[str, str] = {}  # saved URL -> local href
 
     def same_origin(self, url: str) -> bool:
         return _same_origin(url, *self.base)
@@ -318,7 +322,7 @@ class AssetCapture:
         request = response.request
         content_type = response.headers.get("content-type", "")
         if (request.method != "GET" or response.status != 200 or request.resource_type == "document"
-                or _is_html(content_type) or response.url in self._seen or not self.same_origin(response.url)):
+                or _is_html(content_type) or response.url in self._url_to_path or not self.same_origin(response.url)):
             return
         target = self.target(response.url)
         if target is None:
@@ -330,15 +334,14 @@ class AssetCapture:
         self.save_bytes(response.url, *target, body, content_type)
 
     def save_bytes(self, url: str, rel: Path, out_path: Path, body: bytes, content_type: str) -> None:
-        if not body or url in self._seen:
+        if not body or url in self._url_to_path:
             return
         # A.png and a.png are one file on Windows/macOS: give the second URL its own name.
         if self._claimed.setdefault(str(out_path).lower(), url) != url:
-            rel = rel.with_name(f"{rel.stem}.__c_{hashlib.sha256(url.encode()).hexdigest()[:12]}{rel.suffix}")
+            rel = rel.with_name(f"{rel.stem}.__c_{_sha12(url)}{rel.suffix}")
             out_path = self.out_dir / rel
         if out_path.is_dir():
             return
-        self._seen.add(url)
         out_path.parent.mkdir(parents=True, exist_ok=True)
         out_path.write_bytes(body)
         self._url_to_path[url] = quote("/" + rel.as_posix())  # "a b.png" must stay one token in url(...)
@@ -356,7 +359,7 @@ class AssetCapture:
 
     async def _download(self, url: str, quiet: bool) -> None:
         target = self.target(url)
-        if target is None or url in self._seen:
+        if target is None or url in self._url_to_path:
             return
         warn = (lambda why: None) if quiet else (lambda why: print(f"  ⚠ Could not capture asset {url}: {why}"))
         async with self._fetch_slots:

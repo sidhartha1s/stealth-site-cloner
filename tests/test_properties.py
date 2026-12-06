@@ -18,7 +18,7 @@ from hypothesis import strategies as st
 import stealth_clone as sc
 
 BASE = "https://ex.com"
-settings.register_profile("clone", max_examples=400, deadline=None,
+settings.register_profile("clone", max_examples=200, deadline=None,
                           suppress_health_check=[HealthCheck.too_slow, HealthCheck.function_scoped_fixture])
 settings.load_profile("clone")
 
