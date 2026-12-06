@@ -25,6 +25,7 @@ class FixtureHandler(SimpleHTTPRequestHandler):
         pass
 
     def send_head(self):
+        self.server.hits.append(self.path)
         time.sleep(DELAY_S)
         path = Path(self.translate_path(self.path))
         if path.is_dir():
@@ -42,17 +43,18 @@ class FixtureHandler(SimpleHTTPRequestHandler):
 
 def serve_fixture():
     server = ThreadingHTTPServer(("127.0.0.1", 0), functools.partial(FixtureHandler, directory=str(FIXTURE)))
+    server.hits = []
     threading.Thread(target=server.serve_forever, daemon=True).start()
     return server
 
 
 def run_clone(out, **kwargs):
+    """Clone the fixture into out; return (base URL, list of request paths the server saw)."""
     server = serve_fixture()
     base = f"http://127.0.0.1:{server.server_port}/"
     try:
-        started = time.perf_counter()
         asyncio.run(clone(base, out, settle_ms=200, **kwargs))
-        return base, time.perf_counter() - started
+        return base, server.hits
     finally:
         server.shutdown()
 
@@ -62,7 +64,7 @@ class CaptureModeTests(unittest.TestCase):
     def setUpClass(cls):
         cls.tmp = tempfile.TemporaryDirectory()
         cls.out = Path(cls.tmp.name)
-        cls.base, cls.seconds = run_clone(cls.out, screenshots=True, capture_assets=True)
+        cls.base, cls.hits = run_clone(cls.out, screenshots=True, capture_assets=True)
         cls.files = {p.relative_to(cls.out).as_posix() for p in cls.out.rglob("*") if p.is_file()}
 
     @classmethod
@@ -92,6 +94,8 @@ class CaptureModeTests(unittest.TestCase):
             "media/brochure.webp",              # in HTML but never loaded by the browser
             "assets/images/hidden.png",         # bare filename inside a JS string
             "assets/images/sprite.webp",        # absolute path inside a JS string
+            "assets/images/card-320.png",       # srcset sizes the viewport did not pick
+            "assets/images/card-1280.png",
         }
         self.assertTrue(expected <= self.files, expected - self.files)
         css = [f for f in self.files if f.startswith("assets/site.") and f.endswith(".css")]
@@ -103,6 +107,11 @@ class CaptureModeTests(unittest.TestCase):
         manifest = json.loads(self.html("asset-manifest.json"))
         self.assertFalse([m for m in manifest if m["content_type"].startswith("text/html")])
         self.assertEqual(sorted(m["path"] for m in manifest), [m["path"] for m in manifest])
+
+    def test_links_shared_by_several_pages_are_fetched_once(self):
+        # /missing/photo.jpg (404) and /legal.html (a page) are linked from three pages each.
+        self.assertEqual(self.hits.count("/missing/photo.jpg"), 1)
+        self.assertLessEqual(self.hits.count("/legal.html"), 2)  # once rendered, at most once probed as a link
 
     def test_saved_html_is_rewritten_for_local_replay(self):
         home = self.html("index.html")
