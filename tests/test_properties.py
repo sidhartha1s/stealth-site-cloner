@@ -82,12 +82,12 @@ class PathInvariants(unittest.TestCase):
 class OriginInvariants(unittest.TestCase):
     hosts = st.text(string.ascii_lowercase, min_size=1, max_size=6).map(lambda h: h + ".com")
 
-    @given(st.text(max_size=60))
-    def test_same_origin_never_raises_and_only_accepts_the_base(self, text):
-        result = sc._same_origin(text, "ex.com", "https", 443)
-        if result:
-            p = urlparse(text)
-            self.assertEqual((p.scheme, p.hostname, sc._normalized_port(p)), ("https", "ex.com", 443))
+    @given(st.sampled_from(["https", "http", "ftp", ""]), st.sampled_from(["ex.com", "EX.com", "ex.com.evil.org", "xex.com", ""]),
+           st.sampled_from(["", ":443", ":8443", ":80", ":x"]), st.text(max_size=12))
+    def test_same_origin_accepts_exactly_the_base_and_never_raises(self, scheme, host, port, rest):
+        url = f"{scheme}://{host}{port}/{rest}" if scheme else f"{host}{port}/{rest}"
+        expected = scheme == "https" and host.lower() == "ex.com" and port in ("", ":443")
+        self.assertEqual(sc._same_origin(url, "ex.com", "https", 443), expected, url)
 
     @given(st.sampled_from([".evil.org", "-cdn.net", ":8443", "evil.com"]), url_path)
     def test_rewrite_leaves_cross_origin_urls_alone(self, tail, path):
@@ -97,6 +97,11 @@ class OriginInvariants(unittest.TestCase):
         out = sc.rewrite_same_origin_urls(html, BASE + "/")
         self.assertIn(f'href="{foreign}"', out)
         self.assertIn('src="/logo.png"', out)
+
+    @given(st.sampled_from(['"', "'", ")", " ", "", "/x", "?q=1", "#top"]))
+    def test_rewrite_still_turns_same_origin_urls_root_relative(self, after):
+        out = sc.rewrite_same_origin_urls(f"a {BASE}{after}", BASE + "/")
+        self.assertEqual(out, f"a {after}")
 
     @given(st.text(string.ascii_letters + "./_-", min_size=1, max_size=30))
     def test_js_name_guesses_never_leave_the_origin(self, raw):
