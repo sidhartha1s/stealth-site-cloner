@@ -16,6 +16,8 @@ from stealth_clone import clone
 
 FIXTURE = Path(__file__).parent / "fixture_site"
 DELAY_S = 0.15
+# Served from memory: a file and a folder can't share a name on disk, but URLs can.
+VIRTUAL = {"/media/hero": b"hero-image", "/media/hero/x.jpg": b"hero-x-image"}
 
 
 class FixtureHandler(SimpleHTTPRequestHandler):
@@ -27,6 +29,14 @@ class FixtureHandler(SimpleHTTPRequestHandler):
     def send_head(self):
         self.server.hits.append(self.path)
         time.sleep(DELAY_S)
+        if self.path in VIRTUAL:
+            body = VIRTUAL[self.path]
+            self.send_response(200)
+            self.send_header("Content-Type", "image/jpeg")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return None
         path = Path(self.translate_path(self.path))
         if path.is_dir():
             path = path / "index.html"
@@ -112,6 +122,17 @@ class CaptureModeTests(unittest.TestCase):
         # /missing/photo.jpg (404) and /legal.html (a page) are linked from three pages each.
         self.assertEqual(self.hits.count("/missing/photo.jpg"), 1)
         self.assertLessEqual(self.hits.count("/legal.html"), 2)  # once rendered, at most once probed as a link
+
+    def test_an_asset_that_cannot_be_written_does_not_lose_the_page(self):
+        # /media/hero is saved as a file, so /media/hero/x.jpg has nowhere to go; legal.html links both.
+        self.assertIn("legal.html", self.files)
+        self.assertEqual(len({"media/hero", "media/hero/x.jpg"} & self.files), 1)
+
+    def test_pages_sharing_an_html_only_asset_both_point_at_the_saved_copy(self):
+        for page in ("about/index.html", "blog/post-1/index.html"):
+            html = self.html(page)
+            self.assertNotIn("print.css?v=9", html, page)
+            self.assertRegex(html, r'href="/assets/print\.__q_[0-9a-f]+\.css"', page)
 
     def test_saved_html_is_rewritten_for_local_replay(self):
         home = self.html("index.html")

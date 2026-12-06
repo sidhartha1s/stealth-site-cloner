@@ -14,11 +14,11 @@ import asyncio
 import hashlib
 import json
 import re
-import urllib.request
 from html import escape, unescape
 from pathlib import Path
 from urllib.parse import parse_qsl, unquote, urljoin, urlparse
 
+import requests
 from defusedxml import ElementTree as ET
 from playwright.async_api import async_playwright
 from playwright_stealth import Stealth
@@ -28,6 +28,7 @@ CONCURRENCY = 3  # parallel browser pages
 FETCH_CONCURRENCY = 16  # parallel asset downloads (they share the browser's connections and cookies)
 MAX_SITEMAP_BYTES = 25 * 1024 * 1024  # cap per sitemap response
 MAX_ASSET_BYTES = 100 * 1024 * 1024  # cap per captured asset
+ASSET_TIMEOUT_MS = 300_000  # whole download; Playwright has no per-read timeout, so this is generous for big files
 WINDOWS_UNSAFE_CHARS = set('<>:"|?*')
 HEAD_RE = re.compile(r"<head\b[^>]*>", re.IGNORECASE)
 HEAD_CLOSE_RE = re.compile(r"</head\s*>", re.IGNORECASE)
@@ -86,15 +87,18 @@ def _is_html(content_type: str) -> bool:
 def _fetch_capped(url: str) -> bytes | None:
     """GET with a hard size cap to avoid runaway sitemap payloads."""
     try:
-        with urllib.request.urlopen(url, timeout=20) as resp:
-            body = resp.read(MAX_SITEMAP_BYTES + 1)
+        with requests.get(url, timeout=20, stream=True) as resp:
+            resp.raise_for_status()
+            buf = bytearray()
+            for chunk in resp.iter_content(chunk_size=64 * 1024):
+                buf.extend(chunk)
+                if len(buf) > MAX_SITEMAP_BYTES:
+                    print(f"  ⚠ {url} exceeded {MAX_SITEMAP_BYTES} bytes — skipped")
+                    return None
+            return bytes(buf)
     except Exception as e:
         print(f"  ⚠ Could not fetch {url}: {e}")
         return None
-    if len(body) > MAX_SITEMAP_BYTES:
-        print(f"  ⚠ {url} exceeded {MAX_SITEMAP_BYTES} bytes — skipped")
-        return None
-    return body
 
 
 def fetch_sitemap_urls(sitemap_url: str, base_host: str, base_scheme: str, base_port: int,
@@ -244,6 +248,17 @@ def replace_html_urls(html: str, callback) -> str:
     return HTML_URL_RE.sub(replacer, html)
 
 
+def srcset_urls(value: str) -> list[str]:
+    """Every URL in a srcset ("a.webp 320w, b.webp 640w"); commas inside a URL (w_300,h_200/x.jpg) are kept."""
+    urls = []
+    for token in value.split():
+        descriptor = re.match(r"\d+(?:\.\d+)?[wxh](?:,(.*))?$", token)
+        url = descriptor.group(1) if descriptor else token
+        if url and url.rstrip(","):
+            urls.append(url.rstrip(","))
+    return urls
+
+
 def strip_runtime_artifacts(html: str) -> str:
     for pattern in RUNTIME_ARTIFACT_RES:
         html = pattern.sub("", html)
@@ -258,7 +273,7 @@ class AssetCapture:
         self.base = (base_host, base_scheme, base_port)
         self.request = None  # the browser context's APIRequestContext, set by clone()
         self._seen: set[str] = set()  # saved
-        self._tried: set[str] = set()  # fetched by URL, whatever the outcome
+        self._fetches: dict[str, asyncio.Task] = {}  # one download per URL per run
         self._tasks: set[asyncio.Task] = set()
         self._fetch_slots = asyncio.Semaphore(FETCH_CONCURRENCY)
         self.manifest: list[dict[str, str | int]] = []
@@ -312,40 +327,44 @@ class AssetCapture:
         self.manifest.append({"url": url, "path": str(rel), "bytes": len(body), "content_type": content_type})
 
     async def fetch(self, url: str, quiet: bool = False) -> None:
-        """Download one asset through the browser context, so the site's cookies and connections are reused."""
+        """Download one asset through the browser context, so the site's cookies and connections are reused.
+
+        Pages share their nav links (which turn out to be HTML), so each URL is downloaded once per run;
+        a page that needs a URL another page is already downloading waits for that download to finish.
+        """
+        if url not in self._fetches:
+            self._fetches[url] = asyncio.create_task(self._download(url, quiet))
+        await self._fetches[url]
+
+    async def _download(self, url: str, quiet: bool) -> None:
         target = self.target(url)
-        # Pages share their nav links, which turn out to be HTML: try each URL once per run, not once per page.
-        if target is None or url in self._seen or url in self._tried:
+        if target is None or url in self._seen:
             return
-        self._tried.add(url)
+        warn = (lambda why: None) if quiet else (lambda why: print(f"  ⚠ Could not capture asset {url}: {why}"))
         async with self._fetch_slots:
-            error = None
-            for _ in range(2):  # one retry, for network errors only; an HTTP error status is final
+            for attempt in range(2):  # one retry, for network errors only; an HTTP error status is final
                 try:
-                    resp = await self.request.get(url, timeout=20000)
+                    resp = await self.request.get(url, timeout=ASSET_TIMEOUT_MS)
                     break
                 except Exception as e:
-                    error = e
-            else:
-                if not quiet:
-                    print(f"  ⚠ Could not capture asset {url}: {error}")
-                return
-            content_type = resp.headers.get("content-type", "")
-            if resp.status >= 400:
-                if not quiet:
-                    print(f"  ⚠ Could not capture asset {url}: HTTP {resp.status}")
-                return
-            if _is_html(content_type):
-                return
-            if int(resp.headers.get("content-length") or 0) > MAX_ASSET_BYTES or len(body := await resp.body()) > MAX_ASSET_BYTES:
-                print(f"  ⚠ {url} exceeded {MAX_ASSET_BYTES} bytes — skipped")
-                return
-        self.save_bytes(url, *target, body, content_type)
+                    if attempt:
+                        return warn(e)
+            try:  # a bad header, an unreadable body or a file where a folder is needed costs the asset, not the page
+                content_type = resp.headers.get("content-type", "")
+                if resp.status >= 400:
+                    return warn(f"HTTP {resp.status}")
+                if _is_html(content_type):
+                    return
+                if int(resp.headers.get("content-length") or 0) > MAX_ASSET_BYTES or len(body := await resp.body()) > MAX_ASSET_BYTES:
+                    print(f"  ⚠ {url} exceeded {MAX_ASSET_BYTES} bytes — skipped")
+                    return
+                self.save_bytes(url, *target, body, content_type)
+            except Exception as e:
+                warn(e)
 
     async def capture_html_references(self, html: str, page_url: str) -> None:
         raws = [m.group(1) or m.group(2) or "" for m in HTML_URL_RE.finditer(html)]
-        # every size listed in srcset, not just the one this viewport loaded ("." skips base64 shards of data: URIs)
-        raws += [c.split()[0] for m in SRCSET_RE.finditer(html) for c in m.group(1).split(",") if "." in c]
+        raws += [u for m in SRCSET_RE.finditer(html) for u in srcset_urls(m.group(1))]
         urls = {urljoin(page_url, raw) for r in raws if (raw := unescape(r)) and not raw.startswith(("data:", "blob:", "#"))}
         await asyncio.gather(*(self.fetch(u) for u in sorted(urls) if self.same_origin(u)))
 
@@ -397,9 +416,12 @@ class AssetCapture:
 async def render_page(page, url: str, out_dir: Path, settle_ms: int, screenshots: bool,
                       asset_capture: AssetCapture | None) -> bool:
     rel = url_to_path(url)
-    out_path = (out_dir / rel).resolve() if rel else None
-    if out_path is None or not out_path.is_relative_to(out_dir.resolve()):
+    if rel is None:
         print(f"  ✗ {url} — unsafe path, skipped")
+        return False
+    out_path = (out_dir / rel).resolve()
+    if not out_path.is_relative_to(out_dir.resolve()):
+        print(f"  ✗ {url} — path escapes output dir, skipped")
         return False
     out_path.parent.mkdir(parents=True, exist_ok=True)
     try:
