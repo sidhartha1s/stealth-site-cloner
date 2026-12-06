@@ -138,11 +138,13 @@ class RenderOnlyModeTests(unittest.TestCase):
                     browser = pw.chromium.launch(args=["--allow-file-access-from-files", "--disable-web-security"])
                     page = browser.new_page()
                     page.goto((out / "index.html").resolve().as_uri())
+                    # URLs built against location.href point at file:///assets/..., which <base href> does not fix.
                     result = page.evaluate("""async () => {
-                        const f = await fetch("/assets/site.css").then(r => r.text());
-                        const x = await new Promise(ok => { const r = new XMLHttpRequest();
-                            r.open("GET", "/assets/app.js"); r.onload = () => ok(r.responseText); r.send(); });
-                        const w = await new Promise(ok => { try { const wk = new Worker("/assets/worker.js");
+                        const disk = (p) => new URL(p, location.href);
+                        const get = (input) => fetch(input).then(r => r.text()).catch(e => "failed " + e.name);
+                        const f = await get(disk("/assets/site.css"));
+                        const x = await get(new Request(disk("/assets/app.js").href));
+                        const w = await new Promise(ok => { try { const wk = new Worker(disk("/assets/worker.js"));
                             wk.onmessage = e => ok(e.data); wk.onerror = () => ok("worker error"); }
                             catch (e) { ok("threw " + e.name); } });
                         return {f, x, w};
