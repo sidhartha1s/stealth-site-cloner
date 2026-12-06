@@ -16,7 +16,7 @@ import json
 import re
 from html import escape, unescape
 from pathlib import Path
-from urllib.parse import parse_qsl, unquote, urljoin, urlparse
+from urllib.parse import parse_qsl, quote, unquote, urljoin, urlparse
 
 import requests
 from defusedxml import ElementTree as ET
@@ -41,7 +41,7 @@ SRCSET_RE = re.compile(r"""srcset=["']([^"']+)["']""", re.IGNORECASE)  # "a.webp
 RUNTIME_ARTIFACT_RES = [
     re.compile(r"""<script\b[^>]*\bsrc=["'][^"']*/?Build/[^"']+\.(?:loader|framework)\.js(?:\?[^"']*)?["'][^>]*>\s*</script>""", re.I),
     re.compile(r"""<script\b[^>]*\bsrc=["'][^"']*(?:cloudflareinsights\.com|snap\.licdn\.com|mtm\.[^"']*/matomo\.js)[^"']*["'][^>]*>\s*</script>""", re.I),
-    re.compile(r"""<script\b(?![^>]*\btype=["']application/ld\+json["'])[^>]*>.*?(?:_linkedin_partner_id|_paq\.push|matomo\.js|snap\.licdn\.com).*?</script>""", re.I | re.S),
+    re.compile(r"""<script\b(?![^>]*\btype=["']application/ld\+json["'])[^>]*>(?:(?!</script>).)*?(?:_linkedin_partner_id|_paq\.push|matomo\.js|snap\.licdn\.com)(?:(?!</script>).)*?</script>""", re.I | re.S),
 ]
 JS_ASSET_RE = re.compile(
     r"""["'`]([A-Za-z0-9_./-]+\.(?:drc|ktx2|wasm|json|exr|png|jpe?g|webp|js|"""
@@ -137,9 +137,19 @@ def fetch_sitemap_urls(sitemap_url: str, base_host: str, base_scheme: str, base_
 
 
 def _safe_parts(raw_path: str) -> list[str]:
-    """Path components with traversal (``..``/``.``), control and Windows-unsafe characters dropped."""
-    return [p for p in raw_path.split("/") if p and p not in ("..", ".")
-            and not any(ord(ch) < 32 or ch in WINDOWS_UNSAFE_CHARS for ch in p)]
+    """Path components that every OS can write: traversal (``..``/``.``), control and Windows-unsafe characters
+    dropped, trailing dots/spaces trimmed (Windows would silently drop them), names over 200 bytes shortened."""
+    parts = [p.rstrip(". ") for p in raw_path.split("/") if p not in ("..", ".")
+             and not any(ord(ch) < 32 or ch in WINDOWS_UNSAFE_CHARS for ch in p)]
+    return [_short_name(p) for p in parts if p]
+
+
+def _short_name(name: str) -> str:
+    if len(name.encode("utf-8")) <= 200:
+        return name
+    suffix = Path(name).suffix if len(Path(name).suffix) <= 16 else ""
+    stem = name.encode("utf-8")[:120].decode("utf-8", errors="ignore")
+    return f"{stem}__l_{hashlib.sha256(name.encode('utf-8')).hexdigest()[:12]}{suffix}"
 
 
 def url_to_path(url: str) -> Path | None:
@@ -232,7 +242,8 @@ def inject_base_href(html: str, url: str) -> str:
 
 def rewrite_same_origin_urls(html: str, url: str) -> str:
     """Rewrite absolute same-origin URLs to root-relative URLs for local HTTP replay."""
-    return html.replace(origin_base_href(url).rstrip("/"), "")
+    origin = re.escape(origin_base_href(url).rstrip("/"))
+    return re.sub(origin + r"(?=[/?#\"'\s<>)]|$)", "", html)  # not https://ex.com.evil.org or :8443
 
 
 def replace_html_urls(html: str, callback) -> str:
@@ -274,6 +285,7 @@ class AssetCapture:
         self.request = None  # the browser context's APIRequestContext, set by clone()
         self._seen: set[str] = set()  # saved
         self._fetches: dict[str, asyncio.Task] = {}  # one download per URL per run
+        self._claimed: dict[str, str] = {}  # lower-cased output path -> URL saved there
         self._tasks: set[asyncio.Task] = set()
         self._fetch_slots = asyncio.Semaphore(FETCH_CONCURRENCY)
         self.manifest: list[dict[str, str | int]] = []
@@ -318,12 +330,18 @@ class AssetCapture:
         self.save_bytes(response.url, *target, body, content_type)
 
     def save_bytes(self, url: str, rel: Path, out_path: Path, body: bytes, content_type: str) -> None:
-        if not body or url in self._seen or out_path.is_dir():
+        if not body or url in self._seen:
+            return
+        # A.png and a.png are one file on Windows/macOS: give the second URL its own name.
+        if self._claimed.setdefault(str(out_path).lower(), url) != url:
+            rel = rel.with_name(f"{rel.stem}.__c_{hashlib.sha256(url.encode()).hexdigest()[:12]}{rel.suffix}")
+            out_path = self.out_dir / rel
+        if out_path.is_dir():
             return
         self._seen.add(url)
         out_path.parent.mkdir(parents=True, exist_ok=True)
         out_path.write_bytes(body)
-        self._url_to_path[url] = "/" + rel.as_posix()
+        self._url_to_path[url] = quote("/" + rel.as_posix())  # "a b.png" must stay one token in url(...)
         self.manifest.append({"url": url, "path": str(rel), "bytes": len(body), "content_type": content_type})
 
     async def fetch(self, url: str, quiet: bool = False) -> None:

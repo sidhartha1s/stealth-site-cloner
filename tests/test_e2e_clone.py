@@ -141,6 +141,7 @@ class CaptureModeTests(unittest.TestCase):
         self.assertIn(f'href="/{css}"', home)
         self.assertNotIn("snap.licdn.com", home)
         self.assertNotIn("_linkedin_partner_id", home)
+        self.assertIn('<script src="/assets/app.js">', home)  # the site's own script survives tracker stripping
         self.assertIn("rendered by js", home)
 
 

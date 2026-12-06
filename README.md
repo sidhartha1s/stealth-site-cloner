@@ -48,6 +48,7 @@ python3 -m http.server 8080
 | `docs/DESIGN_EXTRACTION.md` | Optional `skillui` design-summary add-on |
 | `docs/PLAYWRIGHT_COMPARISON.md`, `docs/LOCAL_CLONE_AUDIT.md` | Comparison and audit walkthroughs |
 | `skills/clone-site/SKILL.md` | Drop-in agent skill for Claude Code or Codex |
+| `tests/` | Unit, property (`hypothesis`) and end-to-end tests; the e2e suite clones `tests/fixture_site` through a real browser. Run: `pip install -r requirements-dev.txt && python -m pytest tests` |
 
 ## Notes / gotchas
 
