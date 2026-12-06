@@ -65,6 +65,12 @@ class AssetRewriteTests(unittest.TestCase):
         self.assertIn(f'src="/{rel.as_posix()}"', rewritten)
         self.assertNotIn("/_next/image?", rewritten)
 
+    def test_css_url_is_a_reference_but_js_function_calls_are_not(self):
+        refs = [m.group(1) or m.group(2) for m in HTML_URL_RE.finditer(
+            '<div style="background:url(\'/a.png\')"></div><style>i{src:url(/f.woff2)}</style>'
+            "<script>measurementUrl(d.referrer); x.url(raw); $url(y)</script>")]
+        self.assertEqual(refs, ["/a.png", "/f.woff2"])
+
     def test_prepare_html_keeps_uncaptured_same_origin_url_root_relative(self):
         capture = AssetCapture(Path("."), "example.com", "https", 443)
         rewritten = capture.prepare_html(
