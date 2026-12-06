@@ -1,0 +1,130 @@
+"""End-to-end: clone the local fixture site through a real headless browser and check every output file.
+
+The fixture server adds a fixed delay per request so slow, one-at-a-time fetching shows up in the run time.
+"""
+import asyncio
+import functools
+import json
+import tempfile
+import threading
+import time
+import unittest
+from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+from stealth_clone import clone
+
+FIXTURE = Path(__file__).parent / "fixture_site"
+DELAY_S = 0.15
+
+
+class FixtureHandler(SimpleHTTPRequestHandler):
+    """Serve fixture_site with PORT placeholders filled in and a fixed per-request delay."""
+
+    def log_message(self, *args):
+        pass
+
+    def send_head(self):
+        time.sleep(DELAY_S)
+        path = Path(self.translate_path(self.path))
+        if path.is_dir():
+            path = path / "index.html"
+        if path.suffix in (".html", ".xml") and path.is_file():
+            body = path.read_text(encoding="utf-8").replace("PORT", str(self.server.server_port)).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html" if path.suffix == ".html" else "application/xml")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return None
+        return super().send_head()
+
+
+def serve_fixture():
+    server = ThreadingHTTPServer(("127.0.0.1", 0), functools.partial(FixtureHandler, directory=str(FIXTURE)))
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return server
+
+
+def run_clone(out, **kwargs):
+    server = serve_fixture()
+    base = f"http://127.0.0.1:{server.server_port}/"
+    try:
+        started = time.perf_counter()
+        asyncio.run(clone(base, out, settle_ms=200, **kwargs))
+        return base, time.perf_counter() - started
+    finally:
+        server.shutdown()
+
+
+class CaptureModeTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.TemporaryDirectory()
+        cls.out = Path(cls.tmp.name)
+        cls.base, cls.seconds = run_clone(cls.out, screenshots=True, capture_assets=True)
+        cls.files = {p.relative_to(cls.out).as_posix() for p in cls.out.rglob("*") if p.is_file()}
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.tmp.cleanup()
+
+    def html(self, rel):
+        return (self.out / rel).read_text(encoding="utf-8")
+
+    def test_every_same_origin_sitemap_page_is_saved_with_a_screenshot(self):
+        for page in ("index.html", "about/index.html", "blog/post-1/index.html", "legal.html"):
+            self.assertIn(page, self.files)
+        for shot in ("index.png", "about/index.png", "blog/post-1/index.png", "legal.png"):
+            self.assertIn(shot, self.files)
+
+    def test_cross_origin_sitemap_entries_are_skipped(self):
+        self.assertFalse(any("other.example" in f or "page/index.html" == f for f in self.files))
+
+    def test_assets_from_browser_html_and_js_scans_are_saved(self):
+        expected = {
+            "assets/app.js",                    # loaded by the browser
+            "assets/images/logo.png",           # <img>
+            "assets/images/bg.png",             # inline style url()
+            "assets/images/abs.png",            # absolute same-origin URL
+            "assets/images/team.png",           # second page only
+            "assets/images/post.png",           # third page only
+            "media/brochure.webp",              # in HTML but never loaded by the browser
+            "assets/images/hidden.png",         # bare filename inside a JS string
+            "assets/images/sprite.webp",        # absolute path inside a JS string
+        }
+        self.assertTrue(expected <= self.files, expected - self.files)
+        css = [f for f in self.files if f.startswith("assets/site.") and f.endswith(".css")]
+        self.assertEqual(len(css), 1, css)
+        self.assertIn("__q_", css[0])
+
+    def test_broken_links_and_html_are_not_saved_as_assets(self):
+        self.assertNotIn("missing/photo.jpg", self.files)
+        manifest = json.loads(self.html("asset-manifest.json"))
+        self.assertFalse([m for m in manifest if m["content_type"].startswith("text/html")])
+        self.assertEqual(sorted(m["path"] for m in manifest), [m["path"] for m in manifest])
+
+    def test_saved_html_is_rewritten_for_local_replay(self):
+        home = self.html("index.html")
+        self.assertNotIn(self.base.rstrip("/"), home)
+        css = next(f for f in self.files if f.startswith("assets/site.") and f.endswith(".css"))
+        self.assertIn(f'href="/{css}"', home)
+        self.assertNotIn("snap.licdn.com", home)
+        self.assertNotIn("_linkedin_partner_id", home)
+        self.assertIn("rendered by js", home)
+
+
+class RenderOnlyModeTests(unittest.TestCase):
+    def test_pages_get_base_href_and_replay_patch_without_assets(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            base, _ = run_clone(out, single_page=True)
+            files = {p.relative_to(out).as_posix() for p in out.rglob("*") if p.is_file()}
+            self.assertEqual(files, {"index.html"})
+            home = (out / "index.html").read_text(encoding="utf-8")
+            self.assertIn(f'<base href="{base}">', home)
+            self.assertIn("window.fetch = function", home)
+
+
+if __name__ == "__main__":
+    unittest.main()
