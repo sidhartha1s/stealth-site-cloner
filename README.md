@@ -37,7 +37,7 @@ python3 -m http.server 8080
 
 | Path | Role |
 |---|---|
-| `stealth_clone.py` | The renderer: sitemap walk, single-file, ~135 lines |
+| `stealth_clone.py` | The renderer: sitemap walk, single-file, ~500 lines |
 | `flat_clone.py` | Flat homepage clone helper |
 | `verify_clone.py` | Clone verification helper |
 | `scripts/install.sh`, `scripts/install.ps1` | Per-OS installers |

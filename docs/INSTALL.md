@@ -8,7 +8,7 @@
 
 | | Where | Size |
 |---|---|---|
-| Python packages (`requests`, `playwright`, `playwright-stealth`) | Your Python's site-packages | ~30 MB |
+| Python packages (`playwright`, `playwright-stealth`, `defusedxml`) | Your Python's site-packages | ~30 MB |
 | Chromium binary used by Playwright | `~/.cache/ms-playwright/` (Linux) <br> `~/Library/Caches/ms-playwright/` (macOS) <br> `%USERPROFILE%\AppData\Local\ms-playwright\` (Windows) | ~150 MB |
 
 Nothing else is touched. The Chromium build is self-contained and never replaces your system browser.

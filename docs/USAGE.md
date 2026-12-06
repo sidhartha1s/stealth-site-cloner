@@ -118,7 +118,7 @@ Path components that would escape `--out` (including URL-encoded traversal and W
 2. **One browser, multiple pages.** Spins up a single headless Chromium with `playwright-stealth` patches applied. A pool of 3 worker pages pulls URLs from a shared queue.
 3. **Render.** Each page is loaded with `wait_until="domcontentloaded"`, then the configured JS-settle delay, then `page.content()` is written to disk. By default, CSS, images, fonts, and JS are **not** downloaded — the rendered HTML still references them at their original URLs. A replay shim is injected so root-relative SPA/WebGL asset requests resolve to the original host when the HTML is opened from `file://`.
 4. **Mirror.** The URL path is preserved verbatim under `--out`, after path-traversal sanitisation.
-5. **Optional asset capture.** With `--capture-assets`, the browser response stream is saved under `--out`, final HTML references are scanned, JS bundles are scanned for hidden asset strings, and same-origin absolute URLs in saved HTML are rewritten to root-relative paths for local HTTP replay. Query-string asset URLs are saved to deterministic unique paths, so framework endpoints such as Next.js image optimizer URLs do not overwrite each other. An `asset-manifest.json` is written at the output root.
+5. **Optional asset capture.** With `--capture-assets`, the browser response stream is saved under `--out`, final HTML references (every `srcset` size included) and asset names hidden in JS bundles are downloaded in parallel through the browser context (its cookies and connections, each URL tried once per run), and same-origin absolute URLs in saved HTML are rewritten to root-relative paths for local HTTP replay. Query-string asset URLs are saved to deterministic unique paths, so framework endpoints such as Next.js image optimizer URLs do not overwrite each other. An `asset-manifest.json` is written at the output root.
 
 ---
 
@@ -129,6 +129,7 @@ The script is intentionally small. Tune by editing constants near the top of `st
 | Constant | Default | What it controls |
 |---|---|---|
 | `CONCURRENCY` | `3` | Parallel browser pages. Lower it if you're hitting a host that throttles. |
+| `FETCH_CONCURRENCY` | `16` | Parallel asset downloads with `--capture-assets`. They go through the browser context, so they reuse its connections and cookies. Lower it for fragile hosts. |
 
 For longer JS-settle delay, pass `--settle-ms 10000` or another value that fits the site.
 

@@ -2,7 +2,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from stealth_clone import AssetCapture, url_to_asset_path
+from stealth_clone import HTML_URL_RE, AssetCapture, url_to_asset_path
 
 
 class AssetPathTests(unittest.TestCase):

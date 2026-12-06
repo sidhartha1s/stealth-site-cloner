@@ -34,6 +34,7 @@ HEAD_CLOSE_RE = re.compile(r"</head\s*>", re.IGNORECASE)
 BASE_RE = re.compile(r"<base\b", re.IGNORECASE)
 # src=/href= attributes and CSS url(...); the lookbehind skips JS calls such as measurementUrl(raw).
 HTML_URL_RE = re.compile(r"""(?:src|href)=["']([^"']+)["']|(?<![\w$.])url\(["']?([^"')]+)["']?\)""", re.IGNORECASE)
+SRCSET_RE = re.compile(r"""srcset=["']([^"']+)["']""", re.IGNORECASE)  # "a.webp 320w, b.webp 640w"
 # Script tags dropped before saving: Unity loaders the runtime injects (replaying them loads the build twice)
 # and tracking beacons whose endpoints a local server cannot answer.
 RUNTIME_ARTIFACT_RES = [
@@ -342,8 +343,10 @@ class AssetCapture:
         self.save_bytes(url, *target, body, content_type)
 
     async def capture_html_references(self, html: str, page_url: str) -> None:
-        urls = {urljoin(page_url, raw) for m in HTML_URL_RE.finditer(html)
-                if (raw := unescape(m.group(1) or m.group(2) or "")) and not raw.startswith(("data:", "blob:", "#"))}
+        raws = [m.group(1) or m.group(2) or "" for m in HTML_URL_RE.finditer(html)]
+        # every size listed in srcset, not just the one this viewport loaded ("." skips base64 shards of data: URIs)
+        raws += [c.split()[0] for m in SRCSET_RE.finditer(html) for c in m.group(1).split(",") if "." in c]
+        urls = {urljoin(page_url, raw) for r in raws if (raw := unescape(r)) and not raw.startswith(("data:", "blob:", "#"))}
         await asyncio.gather(*(self.fetch(u) for u in sorted(urls) if self.same_origin(u)))
 
     async def capture_js_references(self, page_url: str) -> None:
