@@ -2,7 +2,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from stealth_clone import HTML_URL_RE, AssetCapture, url_to_asset_path
+from stealth_clone import HTML_URL_RE, AssetCapture, srcset_urls, url_to_asset_path
 
 
 class AssetPathTests(unittest.TestCase):
@@ -70,6 +70,10 @@ class AssetRewriteTests(unittest.TestCase):
             '<div style="background:url(\'/a.png\')"></div><style>i{src:url(/f.woff2)}</style>'
             "<script>measurementUrl(d.referrer); x.url(raw); $url(y)</script>")]
         self.assertEqual(refs, ["/a.png", "/f.woff2"])
+
+    def test_srcset_lists_every_candidate_and_keeps_commas_inside_urls(self):
+        self.assertEqual(srcset_urls("/a.webp 320w, /b.webp 640w"), ["/a.webp", "/b.webp"])
+        self.assertEqual(srcset_urls("/c/w_300,h_200/x.jpg 300w,/y.jpg 2x"), ["/c/w_300,h_200/x.jpg", "/y.jpg"])
 
     def test_prepare_html_keeps_uncaptured_same_origin_url_root_relative(self):
         capture = AssetCapture(Path("."), "example.com", "https", 443)
