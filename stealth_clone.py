@@ -14,11 +14,11 @@ import asyncio
 import hashlib
 import json
 import re
+import urllib.request
 from html import escape, unescape
 from pathlib import Path
 from urllib.parse import parse_qsl, unquote, urljoin, urlparse
 
-import requests
 from defusedxml import ElementTree as ET
 from playwright.async_api import async_playwright
 from playwright_stealth import Stealth
@@ -85,18 +85,15 @@ def _is_html(content_type: str) -> bool:
 def _fetch_capped(url: str) -> bytes | None:
     """GET with a hard size cap to avoid runaway sitemap payloads."""
     try:
-        with requests.get(url, timeout=20, stream=True) as resp:
-            resp.raise_for_status()
-            buf = bytearray()
-            for chunk in resp.iter_content(chunk_size=64 * 1024):
-                buf.extend(chunk)
-                if len(buf) > MAX_SITEMAP_BYTES:
-                    print(f"  ⚠ {url} exceeded {MAX_SITEMAP_BYTES} bytes — skipped")
-                    return None
-            return bytes(buf)
+        with urllib.request.urlopen(url, timeout=20) as resp:
+            body = resp.read(MAX_SITEMAP_BYTES + 1)
     except Exception as e:
         print(f"  ⚠ Could not fetch {url}: {e}")
         return None
+    if len(body) > MAX_SITEMAP_BYTES:
+        print(f"  ⚠ {url} exceeded {MAX_SITEMAP_BYTES} bytes — skipped")
+        return None
+    return body
 
 
 def fetch_sitemap_urls(sitemap_url: str, base_host: str, base_scheme: str, base_port: int,
@@ -315,8 +312,10 @@ class AssetCapture:
     async def fetch(self, url: str, quiet: bool = False) -> None:
         """Download one asset through the browser context, so the site's cookies and connections are reused."""
         target = self.target(url)
-        if target is None or url in self._seen:
+        # Pages share their nav links, which turn out to be HTML: try each URL once per run, not once per page.
+        if target is None or url in self._seen or url in self._tried:
             return
+        self._tried.add(url)
         async with self._fetch_slots:
             error = None
             for _ in range(2):  # one retry, for network errors only; an HTTP error status is final
