@@ -123,7 +123,36 @@ class RenderOnlyModeTests(unittest.TestCase):
             self.assertEqual(files, {"index.html"})
             home = (out / "index.html").read_text(encoding="utf-8")
             self.assertIn(f'<base href="{base}">', home)
-            self.assertIn("window.fetch = function", home)
+
+    def test_saved_page_opened_from_disk_still_reaches_the_site(self):
+        """The injected replay patch must route root-relative fetch/XHR/Worker calls from file:// to the origin."""
+        from playwright.sync_api import sync_playwright
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            server = serve_fixture()
+            base = f"http://127.0.0.1:{server.server_port}/"
+            try:
+                asyncio.run(clone(base, out, settle_ms=200, single_page=True))
+                with sync_playwright() as pw:
+                    browser = pw.chromium.launch(args=["--allow-file-access-from-files", "--disable-web-security"])
+                    page = browser.new_page()
+                    page.goto((out / "index.html").resolve().as_uri())
+                    result = page.evaluate("""async () => {
+                        const f = await fetch("/assets/site.css").then(r => r.text());
+                        const x = await new Promise(ok => { const r = new XMLHttpRequest();
+                            r.open("GET", "/assets/app.js"); r.onload = () => ok(r.responseText); r.send(); });
+                        const w = await new Promise(ok => { try { const wk = new Worker("/assets/worker.js");
+                            wk.onmessage = e => ok(e.data); wk.onerror = () => ok("worker error"); }
+                            catch (e) { ok("threw " + e.name); } });
+                        return {f, x, w};
+                    }""")
+                    browser.close()
+            finally:
+                server.shutdown()
+        self.assertIn("font-family", result["f"])
+        self.assertIn("rendered by js", result["x"])
+        self.assertEqual(result["w"], "worker ok")
 
 
 if __name__ == "__main__":
